@@ -1,0 +1,20 @@
+services:
+  pulsenode:
+    build: .
+    container_name: pulsenode-monitor
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - TZ=Asia/Shanghai
+      # 访问地址，用于生成远端节点一键上报命令（请改为你的公网域名或 IP）
+      - APP_URL=${APP_URL:-http://your-server-ip:3000}
+      # 管理员账号密码（留空则首次打开网页时在界面中设置）
+      - ADMIN_USER=${ADMIN_USER:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      # 是否允许未登录访客只读查看节点状态与历史曲线（true / false）
+      - PUBLIC_READ=${PUBLIC_READ:-true}
+    volumes:
+      - ./data:/app/data

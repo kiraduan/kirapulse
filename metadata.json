@@ -1,0 +1,6 @@
+{
+  "name": "星脉监控",
+  "description": "简洁现代的实时服务器监控面板，展示 CPU、内存、硬盘、流量、在线状态及电信、联通、移动三网延迟与丢包曲线，支持深色模式与 PWA。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
