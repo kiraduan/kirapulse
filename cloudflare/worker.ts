@@ -46,8 +46,8 @@ interface Env {
   APP_URL?: string;
 }
 
-const MAX_HIGHRES_POINTS = 360;
-const MAX_ARCHIVE_POINTS = 1440;
+const HIGHRES_RETENTION_MS = 15 * 60_000;
+const ARCHIVE_RETENTION_MS = 25 * 60 * 60_000;
 const ARCHIVE_BUCKET_MS = 60_000;
 const NODE_OFFLINE_AFTER_MS = 35_000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -487,13 +487,13 @@ export class MonitorHub {
       sample.ts,
       JSON.stringify(sample)
     );
+    // Must use indexed time-cutoff DELETE instead of `NOT IN (SELECT ... LIMIT n)`,
+    // which scans hundreds of rows per write and exhausts the free-tier daily rows_read quota.
     sql.exec(
-      `DELETE FROM samples WHERE node_id = ? AND tier = 'hr' AND ts NOT IN (
-        SELECT ts FROM samples WHERE node_id = ? AND tier = 'hr' ORDER BY ts DESC LIMIT ?
-      )`,
+      'DELETE FROM samples WHERE node_id = ? AND tier = ? AND ts < ?',
       nodeId,
-      nodeId,
-      MAX_HIGHRES_POINTS
+      'hr',
+      sample.ts - HIGHRES_RETENTION_MS
     );
 
     const lastAr = sql
@@ -511,12 +511,10 @@ export class MonitorHub {
         JSON.stringify(sample)
       );
       sql.exec(
-        `DELETE FROM samples WHERE node_id = ? AND tier = 'ar' AND ts NOT IN (
-          SELECT ts FROM samples WHERE node_id = ? AND tier = 'ar' ORDER BY ts DESC LIMIT ?
-        )`,
+        'DELETE FROM samples WHERE node_id = ? AND tier = ? AND ts < ?',
         nodeId,
-        nodeId,
-        MAX_ARCHIVE_POINTS
+        'ar',
+        sample.ts - ARCHIVE_RETENTION_MS
       );
     } else {
       const prev = JSON.parse(lastAr[0].data) as NodeSample;
