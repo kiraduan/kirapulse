@@ -16,5 +16,7 @@ services:
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       # 是否允许未登录访客只读查看节点状态与历史曲线（true / false）
       - PUBLIC_READ=${PUBLIC_READ:-true}
+      # 可选：只读 MCP 访问令牌（设置后 /api/mcp 必须携带 Bearer MCP_TOKEN 或管理员令牌）
+      - MCP_TOKEN=${MCP_TOKEN:-}
     volumes:
       - ./data:/app/data

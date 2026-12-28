@@ -8,6 +8,7 @@ import type {
   ProbeMode,
   TimeRange,
 } from '../src/types/monitor.ts';
+import { handleMcpPayload } from '../shared/mcp.ts';
 
 // Minimal ambient typings so this file type-checks cleanly without installing @cloudflare/workers-types.
 interface SqlCursor<T = Record<string, unknown>> {
@@ -43,6 +44,7 @@ interface Env {
   ADMIN_PASSWORD?: string;
   PUBLIC_READ?: string;
   SESSION_SECRET?: string;
+  MCP_TOKEN?: string;
   APP_URL?: string;
 }
 
@@ -403,6 +405,7 @@ export class MonitorHub {
   private ctx: DOState;
   private env: Env;
   private loginFailures = new Map<string, { count: number; resetAt: number }>();
+  private mcpHistoryCache = new Map<string, { expiresAt: number; samples: NodeSample[] }>();
 
   constructor(ctx: DOState, env: Env) {
     this.ctx = ctx;
@@ -576,6 +579,47 @@ export class MonitorHub {
       .slice(-180);
   }
 
+  private getHistoryForMcp(nodeId: string, range: TimeRange): NodeSample[] {
+    const key = `${nodeId}:${range}`;
+    const now = Date.now();
+    const cached = this.mcpHistoryCache.get(key);
+    if (cached && now < cached.expiresAt) {
+      return cached.samples;
+    }
+
+    const sql = this.ctx.storage.sql;
+    const isShort = range === '10m';
+    const tier = isShort ? 'hr' : 'ar';
+    const windowMs = isShort
+      ? 10 * 60_000
+      : range === '1h'
+      ? 60 * 60_000
+      : range === '6h'
+      ? 6 * 60 * 60_000
+      : 24 * 60 * 60_000;
+    const rowLimit = isShort ? 200 : range === '1h' ? 60 : range === '6h' ? 360 : 720;
+    const ttlMs = isShort ? 15_000 : range === '1h' ? 60_000 : 120_000;
+
+    // Indexed DESC + LIMIT bounds rows_read per MCP call even on busy polling.
+    const rows = sql
+      .exec<{ data: string }>(
+        'SELECT data FROM samples WHERE node_id = ? AND tier = ? AND ts >= ? ORDER BY ts DESC LIMIT ?',
+        nodeId,
+        tier,
+        now - windowMs,
+        rowLimit
+      )
+      .toArray();
+    const samples = rows.reverse().map((r) => JSON.parse(r.data) as NodeSample);
+
+    if (this.mcpHistoryCache.size >= 64) {
+      const oldestKey = this.mcpHistoryCache.keys().next().value;
+      if (oldestKey !== undefined) this.mcpHistoryCache.delete(oldestKey);
+    }
+    this.mcpHistoryCache.set(key, { expiresAt: now + ttlMs, samples });
+    return samples;
+  }
+
   private checkRateLimit(ip: string): boolean {
     const now = Date.now();
     const entry = this.loginFailures.get(ip);
@@ -642,6 +686,59 @@ export class MonitorHub {
 
     if (pathname === '/api/stream' && method === 'GET') {
       return json({ error: 'polling_only' }, 501);
+    }
+
+    // --- Read-Only MCP Endpoint (Streamable HTTP JSON-RPC 2.0) ---
+    if (pathname === '/api/mcp') {
+      if (method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (method === 'GET') {
+        return json(
+          {
+            name: 'pulsenode-monitor',
+            transport: 'streamable-http',
+            endpoint: '/api/mcp',
+            message: '请使用 HTTP POST 发送 MCP JSON-RPC 2.0 请求',
+          },
+          405
+        );
+      }
+      if (method === 'POST') {
+        const mcpToken = (this.env.MCP_TOKEN || '').trim();
+        const authHeader = req.headers.get('authorization') || '';
+        const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const hasValidMcpToken = Boolean(mcpToken && provided && safeEqual(mcpToken, provided));
+        const hasAdminSession = hasValidMcpToken ? false : Boolean(await this.getAuthSession(req));
+
+        if (mcpToken) {
+          if (!hasValidMcpToken && !hasAdminSession) {
+            return json({ error: 'MCP 令牌验证失败' }, 401);
+          }
+        } else if (!this.publicRead && !hasAdminSession) {
+          return json({ error: '请先配置 MCP_TOKEN 或使用管理员令牌访问' }, 401);
+        }
+
+        let payload: unknown;
+        try {
+          payload = await req.json();
+        } catch {
+          return json(
+            { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } },
+            400
+          );
+        }
+        const now = Date.now();
+        const result = handleMcpPayload(payload, {
+          listNodes: () => this.listNodes().map((n) => sanitizeNode(n, now)),
+          getHistory: (nodeId, range) => this.getHistoryForMcp(nodeId, range),
+        });
+        if (result.body === null) {
+          return new Response(null, { status: result.status });
+        }
+        return json(result.body, result.status);
+      }
+      return json({ error: 'Method not allowed' }, 405);
     }
 
     // --- Auth Routes ---

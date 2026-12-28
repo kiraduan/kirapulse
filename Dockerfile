@@ -7,6 +7,7 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 COPY index.html tsconfig.json vite.config.ts server.ts ./
 COPY public ./public
+COPY shared ./shared
 COPY src ./src
 
 RUN npm run build
@@ -21,6 +22,7 @@ COPY --from=builder /app/package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./server.ts
+COPY --from=builder /app/shared ./shared
 COPY --from=builder /app/src/types ./src/types
 
 RUN mkdir -p /app/data

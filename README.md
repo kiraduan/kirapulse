@@ -46,8 +46,34 @@ docker compose up -d --build
 | `ADMIN_USER` | `admin` | 管理员用户名 |
 | `ADMIN_PASSWORD` | 空 | 管理员密码；留空时首次访问可在页面中初始化设置并加密保存，设置环境变量后优先以环境变量为准 |
 | `PUBLIC_READ` | `true` | `true` 允许未登录只读查看面板；`false` 查看和全部操作均需登录 |
+| `MCP_TOKEN` | 空 | 可选：只读 MCP 接口 `/api/mcp` 的 Bearer 令牌；设置后客户端必须携带 `Authorization: Bearer <MCP_TOKEN>` 才可调用 |
 
 > Docker 模式如需在公网域名下使用 HTTPS 与 PWA 安装，建议在前面配置 Nginx、Caddy 或 Cloudflare Tunnel 反向代理（注意对 `/api/stream` 关闭缓冲以保证 SSE 实时推送正常）。
+
+## MCP 只读接入（供 Muse / Claude / Cursor 等查询）
+
+Cloudflare Workers 与 Docker/Node 后端均内置了兼容 Streamable HTTP 的只读 **MCP** 接口：`POST /api/mcp`（不会暴露任何节点上报令牌，也不会修改数据）。
+
+内置只读工具：
+- `list_nodes`：列出节点在线状态、资源占用、实时流量与三网延迟摘要
+- `get_node_metrics`：查看单台节点的实时指标与三网延迟/抖动/丢包详情
+- `get_node_history`：查看 `10m` / `1h` / `6h` / `24h` 历史均值、峰值与下采样曲线点
+- `get_alerts_summary`：按阈值检查离线节点、高负载、高延迟与丢包异常
+
+客户端配置示例：
+
+```json
+{
+  "mcpServers": {
+    "pulsenode": {
+      "url": "https://你的域名/api/mcp",
+      "headers": {
+        "Authorization": "Bearer 你的_MCP_TOKEN"
+      }
+    }
+  }
+}
+```
 
 ## 本地开发运行
 

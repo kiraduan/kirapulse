@@ -17,6 +17,7 @@ import type {
   ProbeMode,
   TimeRange,
 } from './src/types/monitor.ts';
+import { handleMcpPayload } from './shared/mcp.ts';
 
 dotenv.config();
 
@@ -900,6 +901,53 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, time: Date.now() });
+  });
+
+  // --- Read-Only MCP Endpoint (Streamable HTTP JSON-RPC 2.0) ---
+  app.all('/api/mcp', (req: Request, res: Response) => {
+    if (req.method === 'DELETE') {
+      res.status(204).end();
+      return;
+    }
+    if (req.method === 'GET') {
+      res.status(405).json({
+        name: 'pulsenode-monitor',
+        transport: 'streamable-http',
+        endpoint: '/api/mcp',
+        message: '请使用 HTTP POST 发送 MCP JSON-RPC 2.0 请求',
+      });
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.status(405).json({ error: 'Method not allowed' });
+      return;
+    }
+
+    const mcpToken = (process.env.MCP_TOKEN || '').trim();
+    const authHeader = req.get('authorization') || '';
+    const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const hasValidMcpToken = Boolean(mcpToken && provided && safeTokenCompare(mcpToken, provided));
+    const hasAdminSession = hasValidMcpToken ? false : Boolean(getRequestAdmin(req));
+
+    if (mcpToken) {
+      if (!hasValidMcpToken && !hasAdminSession) {
+        res.status(401).json({ error: 'MCP 令牌验证失败' });
+        return;
+      }
+    } else if (!PUBLIC_READ && !hasAdminSession) {
+      res.status(401).json({ error: '请先配置 MCP_TOKEN 或使用管理员令牌访问' });
+      return;
+    }
+
+    const result = handleMcpPayload(req.body, {
+      listNodes: () => Array.from(nodes.values()).map(sanitizeNodeForClient),
+      getHistory: (nodeId, range) => (nodes.has(nodeId) ? getHistoryForRange(nodeId, range) : []),
+    });
+    if (result.body === null) {
+      res.status(result.status).end();
+      return;
+    }
+    res.status(result.status).json(result.body);
   });
 
   // --- Admin Auth Routes ---
