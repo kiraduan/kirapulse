@@ -36,7 +36,7 @@ const SAMPLE_INTERVAL_MS = 2000;
 const MAX_HIGHRES_POINTS = 360;
 const MAX_ARCHIVE_POINTS = 1440;
 const ARCHIVE_BUCKET_MS = 60_000;
-const NODE_OFFLINE_AFTER_MS = 30_000;
+const NODE_OFFLINE_AFTER_MS = 180_000;
 
 interface ProbeAttempt {
   ts: number;
@@ -834,7 +834,7 @@ function buildAgentScript(nodeId: string, token: string, baseUrl: string): strin
 # 星脉监控 Linux 节点上报脚本 (依赖: bash, curl, awk, df)
 ENDPOINT="${baseUrl}/api/nodes/${nodeId}/metrics"
 TOKEN="${token}"
-INTERVAL=3
+INTERVAL=60
 
 read_cpu() { awk '/^cpu / {print $2+$3+$4+$5+$6+$7+$8, $5+$6}' /proc/stat; }
 read_net() { awk -F'[: ]+' 'NR>2 && $2!="lo" && $2!~/^docker/ && $2!~/^veth/ {rx+=$3; tx+=$11} END {print rx+0, tx+0}' /proc/net/dev; }

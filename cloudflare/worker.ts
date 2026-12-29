@@ -22,6 +22,8 @@ interface DOStorage {
   sql: SqlStorage;
   get<T = unknown>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
+  getAlarm(): Promise<number | null>;
+  setAlarm(scheduledTime: number | Date): Promise<void>;
 }
 interface DOState {
   storage: DOStorage;
@@ -50,8 +52,12 @@ interface Env {
 
 const HIGHRES_RETENTION_MS = 15 * 60_000;
 const ARCHIVE_RETENTION_MS = 25 * 60 * 60_000;
-const ARCHIVE_BUCKET_MS = 60_000;
-const NODE_OFFLINE_AFTER_MS = 35_000;
+const SAMPLE_WRITE_INTERVAL_MS = 60_000;
+const CLEANUP_INTERVAL_MS = 60 * 60_000;
+const MAX_FUTURE_SKEW_MS = 5 * 60_000;
+const MAX_LIVE_RECENT_POINTS = 120;
+const NODE_OFFLINE_AFTER_MS = 180_000;
+const AGENT_REPORT_INTERVAL_SEC = 60;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const PBKDF2_ITERATIONS = 100_000;
 
@@ -67,7 +73,7 @@ interface StoredAdmin {
 }
 
 const DEFAULT_PROBE_CONFIG: ProbeConfig = {
-  intervalSec: 5,
+  intervalSec: AGENT_REPORT_INTERVAL_SEC,
   timeoutMs: 2500,
   windowSize: 30,
   targets: {
@@ -345,7 +351,7 @@ function buildAgentScript(nodeId: string, token: string, baseUrl: string): strin
 # 星脉监控 Linux 节点上报脚本 (依赖: bash, curl, awk, df)
 ENDPOINT="${baseUrl}/api/nodes/${nodeId}/metrics"
 TOKEN="${token}"
-INTERVAL=3
+INTERVAL=${AGENT_REPORT_INTERVAL_SEC}
 
 read_cpu() { awk '/^cpu / {print $2+$3+$4+$5+$6+$7+$8, $5+$6}' /proc/stat; }
 read_net() { awk -F'[: ]+' 'NR>2 && $2!="lo" && $2!~/^docker/ && $2!~/^veth/ {rx+=$3; tx+=$11} END {print rx+0, tx+0}' /proc/net/dev; }
@@ -405,7 +411,16 @@ export class MonitorHub {
   private ctx: DOState;
   private env: Env;
   private loginFailures = new Map<string, { count: number; resetAt: number }>();
-  private mcpHistoryCache = new Map<string, { expiresAt: number; samples: NodeSample[] }>();
+  private historyCache = new Map<string, { expiresAt: number; samples: NodeSample[] }>();
+  // In-memory live state so frequent reports and panel polls do not read/write SQLite every tick.
+  private liveNodes = new Map<string, StoredNode>();
+  private liveRecentSamples = new Map<string, NodeSample[]>();
+  private lastSampleBucket = new Map<string, number>();
+  private dirtyNodeIds = new Set<string>();
+  private cachedProbeConfig: ProbeConfig | null = null;
+  private cachedStoredAdmin: StoredAdmin | null | undefined = undefined;
+  private cachedSessionSecret: string | null = null;
+  private alarmScheduledAt = 0;
 
   constructor(ctx: DOState, env: Env) {
     this.ctx = ctx;
@@ -423,9 +438,107 @@ export class MonitorHub {
           data TEXT NOT NULL,
           PRIMARY KEY (node_id, tier, ts)
         );
-        CREATE INDEX IF NOT EXISTS idx_samples_lookup ON samples (node_id, tier, ts DESC);
       `);
+      // Drop redundant secondary index: PRIMARY KEY (node_id, tier, ts) already supports
+      // indexed time-cutoff DELETE and backward ORDER BY ts DESC scans without doubling rows_written.
+      this.ctx.storage.sql.exec('DROP INDEX IF EXISTS idx_samples_lookup');
+
+      const nodeRows = this.ctx.storage.sql
+        .exec<{ data: string }>('SELECT data FROM nodes')
+        .toArray();
+      const now = Date.now();
+      for (const row of nodeRows) {
+        const node = JSON.parse(row.data) as StoredNode;
+        this.liveNodes.set(node.id, node);
+        const recentRows = this.ctx.storage.sql
+          .exec<{ ts: number; data: string }>(
+            "SELECT ts, data FROM samples WHERE node_id = ? AND tier = 'ar' AND ts >= ? ORDER BY ts DESC LIMIT 15",
+            node.id,
+            now - 15 * 60_000
+          )
+          .toArray();
+        if (recentRows.length > 0) {
+          const ordered = recentRows.reverse().map((r) => JSON.parse(r.data) as NodeSample);
+          this.liveRecentSamples.set(node.id, ordered);
+          const latestSample = ordered[ordered.length - 1];
+          this.lastSampleBucket.set(node.id, this.toMinuteBucket(latestSample.ts));
+          if (!node.latest || latestSample.ts >= node.latest.ts) {
+            node.latest = latestSample;
+            if (latestSample.ts > node.lastSeenAt) node.lastSeenAt = latestSample.ts;
+          }
+        } else if (node.latest?.ts) {
+          this.lastSampleBucket.set(node.id, this.toMinuteBucket(node.latest.ts));
+          this.liveRecentSamples.set(node.id, [node.latest]);
+        }
+      }
+
+      const existingAlarm = await this.ctx.storage.getAlarm();
+      if (existingAlarm && existingAlarm > Date.now()) {
+        this.alarmScheduledAt = existingAlarm;
+      } else if (this.liveNodes.size > 0) {
+        await this.ensureCleanupAlarm();
+      }
     });
+  }
+
+  private toMinuteBucket(ts: number): number {
+    return Math.floor(ts / SAMPLE_WRITE_INTERVAL_MS) * SAMPLE_WRITE_INTERVAL_MS;
+  }
+
+  private async ensureCleanupAlarm(): Promise<void> {
+    const now = Date.now();
+    if (this.alarmScheduledAt > now) return;
+    const nextAt = now + CLEANUP_INTERVAL_MS;
+    await this.ctx.storage.setAlarm(nextAt);
+    this.alarmScheduledAt = nextAt;
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+
+    // 1. Batch-delete expired samples per node using PRIMARY KEY (node_id, tier, ts) time cutoffs.
+    //    Never use `NOT IN (SELECT ... LIMIT n)` and never scan the full table.
+    const arCutoff = now - ARCHIVE_RETENTION_MS;
+    const hrCutoff = now - HIGHRES_RETENTION_MS;
+    for (const nodeId of this.liveNodes.keys()) {
+      try {
+        sql.exec(
+          'DELETE FROM samples WHERE node_id = ? AND tier = ? AND ts < ?',
+          nodeId,
+          'ar',
+          arCutoff
+        );
+        // Also drain any leftover legacy 'hr' rows from before the single-tier optimization.
+        sql.exec(
+          'DELETE FROM samples WHERE node_id = ? AND tier = ? AND ts < ?',
+          nodeId,
+          'hr',
+          hrCutoff
+        );
+      } catch {
+        // Skip failed node cleanup; will retry on the next hourly alarm without looping.
+      }
+    }
+
+    // 2. Checkpoint dirty live node states (lastSeenAt / carriers) to SQLite once per hour.
+    for (const nodeId of Array.from(this.dirtyNodeIds)) {
+      const node = this.liveNodes.get(nodeId);
+      if (node) {
+        try {
+          this.persistNodeRow(node);
+        } catch {
+          // Keep dirty flag unset or avoid retry storms inside the same alarm tick.
+        }
+      }
+      this.dirtyNodeIds.delete(nodeId);
+    }
+
+    // 3. Reschedule next hourly cleanup alarm only while nodes exist.
+    this.alarmScheduledAt = 0;
+    if (this.liveNodes.size > 0) {
+      await this.ensureCleanupAlarm();
+    }
   }
 
   private get publicRead(): boolean {
@@ -443,37 +556,41 @@ export class MonitorHub {
     if (this.env.SESSION_SECRET && this.env.SESSION_SECRET.trim()) {
       return this.env.SESSION_SECRET.trim();
     }
+    if (this.cachedSessionSecret) return this.cachedSessionSecret;
     const existing = await this.ctx.storage.get<string>('session_secret');
-    if (existing) return existing;
+    if (existing) {
+      this.cachedSessionSecret = existing;
+      return existing;
+    }
     const generated = randomHex(32);
     await this.ctx.storage.put('session_secret', generated);
+    this.cachedSessionSecret = generated;
     return generated;
   }
 
   private async getProbeConfig(): Promise<ProbeConfig> {
+    if (this.cachedProbeConfig) return this.cachedProbeConfig;
     const saved = await this.ctx.storage.get<ProbeConfig>('probe_config');
-    return saved || structuredClone(DEFAULT_PROBE_CONFIG);
+    this.cachedProbeConfig = saved || structuredClone(DEFAULT_PROBE_CONFIG);
+    return this.cachedProbeConfig;
   }
 
   private async getStoredAdmin(): Promise<StoredAdmin | null> {
+    if (this.cachedStoredAdmin !== undefined) return this.cachedStoredAdmin;
     const saved = await this.ctx.storage.get<StoredAdmin>('admin_auth');
-    return saved || null;
+    this.cachedStoredAdmin = saved || null;
+    return this.cachedStoredAdmin;
   }
 
   private listNodes(): StoredNode[] {
-    const rows = this.ctx.storage.sql.exec<{ data: string }>('SELECT data FROM nodes').toArray();
-    return rows.map((r) => JSON.parse(r.data) as StoredNode);
+    return Array.from(this.liveNodes.values());
   }
 
   private getNode(id: string): StoredNode | null {
-    const rows = this.ctx.storage.sql
-      .exec<{ data: string }>('SELECT data FROM nodes WHERE id = ?', id)
-      .toArray();
-    if (rows.length === 0) return null;
-    return JSON.parse(rows[0].data) as StoredNode;
+    return this.liveNodes.get(id) ?? null;
   }
 
-  private saveNode(node: StoredNode): void {
+  private persistNodeRow(node: StoredNode): void {
     this.ctx.storage.sql.exec(
       'INSERT INTO nodes (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data',
       node.id,
@@ -481,142 +598,113 @@ export class MonitorHub {
     );
   }
 
-  private appendSample(nodeId: string, sample: NodeSample): void {
-    const sql = this.ctx.storage.sql;
-    sql.exec(
-      'INSERT OR REPLACE INTO samples (node_id, tier, ts, data) VALUES (?, ?, ?, ?)',
-      nodeId,
-      'hr',
-      sample.ts,
-      JSON.stringify(sample)
-    );
-    // Must use indexed time-cutoff DELETE instead of `NOT IN (SELECT ... LIMIT n)`,
-    // which scans hundreds of rows per write and exhausts the free-tier daily rows_read quota.
-    sql.exec(
-      'DELETE FROM samples WHERE node_id = ? AND tier = ? AND ts < ?',
-      nodeId,
-      'hr',
-      sample.ts - HIGHRES_RETENTION_MS
-    );
+  private saveNodeImmediate(node: StoredNode): void {
+    this.liveNodes.set(node.id, node);
+    this.persistNodeRow(node);
+    this.dirtyNodeIds.delete(node.id);
+  }
 
-    const lastAr = sql
-      .exec<{ ts: number; data: string }>(
-        "SELECT ts, data FROM samples WHERE node_id = ? AND tier = 'ar' ORDER BY ts DESC LIMIT 1",
-        nodeId
-      )
-      .toArray();
-    if (lastAr.length === 0 || sample.ts - lastAr[0].ts >= ARCHIVE_BUCKET_MS) {
-      sql.exec(
-        'INSERT OR REPLACE INTO samples (node_id, tier, ts, data) VALUES (?, ?, ?, ?)',
-        nodeId,
-        'ar',
-        sample.ts,
-        JSON.stringify(sample)
-      );
-      sql.exec(
-        'DELETE FROM samples WHERE node_id = ? AND tier = ? AND ts < ?',
-        nodeId,
-        'ar',
-        sample.ts - ARCHIVE_RETENTION_MS
-      );
+  private recordLiveSample(nodeId: string, sample: NodeSample): void {
+    const cutoff = Date.now() - 15 * 60_000;
+    const existing = this.liveRecentSamples.get(nodeId) || [];
+    const last = existing[existing.length - 1];
+    if (last && sample.ts < last.ts) {
+      return;
+    }
+    if (last && sample.ts === last.ts) {
+      existing[existing.length - 1] = sample;
     } else {
-      const prev = JSON.parse(lastAr[0].data) as NodeSample;
-      const merged: NodeSample = {
-        ...sample,
-        ts: prev.ts,
-        cpuPct: Number((prev.cpuPct * 0.7 + sample.cpuPct * 0.3).toFixed(1)),
-        memPct: Number((prev.memPct * 0.7 + sample.memPct * 0.3).toFixed(1)),
-        netRxBps: Math.round(prev.netRxBps * 0.5 + sample.netRxBps * 0.5),
-        netTxBps: Math.round(prev.netTxBps * 0.5 + sample.netTxBps * 0.5),
-      };
-      sql.exec(
-        "UPDATE samples SET data = ? WHERE node_id = ? AND tier = 'ar' AND ts = ?",
-        JSON.stringify(merged),
+      existing.push(sample);
+    }
+    while (existing.length > 0 && existing[0].ts < cutoff) {
+      existing.shift();
+    }
+    if (existing.length > MAX_LIVE_RECENT_POINTS) {
+      existing.splice(0, existing.length - MAX_LIVE_RECENT_POINTS);
+    }
+    this.liveRecentSamples.set(nodeId, existing);
+  }
+
+  private persistThrottledSample(nodeId: string, sample: NodeSample): boolean {
+    const bucketTs = this.toMinuteBucket(sample.ts);
+    const prevBucket = this.lastSampleBucket.get(nodeId) ?? 0;
+    if (bucketTs <= prevBucket) {
+      return false;
+    }
+    // Single-tier 60s write throttling: INSERT OR IGNORE with minute-bucket PK avoids
+    // duplicate updates, secondary index churn, and retry write storms.
+    const bucketSample: NodeSample = { ...sample, ts: bucketTs };
+    try {
+      this.ctx.storage.sql.exec(
+        'INSERT OR IGNORE INTO samples (node_id, tier, ts, data) VALUES (?, ?, ?, ?)',
         nodeId,
-        prev.ts
+        'ar',
+        bucketTs,
+        JSON.stringify(bucketSample)
       );
+      this.lastSampleBucket.set(nodeId, bucketTs);
+      this.invalidateNodeHistoryCache(nodeId);
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  private getHistory(nodeId: string, range: TimeRange): NodeSample[] {
-    const now = Date.now();
-    const sql = this.ctx.storage.sql;
+  private invalidateNodeHistoryCache(nodeId: string): void {
+    for (const key of this.historyCache.keys()) {
+      if (key.startsWith(`${nodeId}:`)) {
+        this.historyCache.delete(key);
+      }
+    }
+  }
+
+  private getLiveRecent(nodeId: string): NodeSample[] {
+    const cutoff = Date.now() - 10 * 60_000;
+    const list = this.liveRecentSamples.get(nodeId) || [];
+    return list.filter((s) => s.ts >= cutoff);
+  }
+
+  private getHistoryCached(nodeId: string, range: TimeRange): NodeSample[] {
     if (range === '10m') {
-      const cutoff = now - 10 * 60_000;
-      return sql
-        .exec<{ data: string }>(
-          "SELECT data FROM samples WHERE node_id = ? AND tier = 'hr' AND ts >= ? ORDER BY ts ASC",
-          nodeId,
-          cutoff
-        )
-        .toArray()
-        .map((r) => JSON.parse(r.data) as NodeSample);
+      const live = this.getLiveRecent(nodeId);
+      if (live.length > 0) return live;
     }
-    const windowMs =
-      range === '1h' ? 60 * 60_000 : range === '6h' ? 6 * 60 * 60_000 : 24 * 60 * 60_000;
-    const cutoff = now - windowMs;
-    const ar = sql
-      .exec<{ data: string }>(
-        "SELECT data FROM samples WHERE node_id = ? AND tier = 'ar' AND ts >= ? ORDER BY ts ASC",
-        nodeId,
-        cutoff
-      )
-      .toArray()
-      .map((r) => JSON.parse(r.data) as NodeSample);
-    if (ar.length >= 12) return ar;
-    const hr = sql
-      .exec<{ data: string }>(
-        "SELECT data FROM samples WHERE node_id = ? AND tier = 'hr' AND ts >= ? ORDER BY ts ASC",
-        nodeId,
-        cutoff
-      )
-      .toArray()
-      .map((r) => JSON.parse(r.data) as NodeSample);
-    const deduped = new Map<number, NodeSample>();
-    for (const s of [...ar, ...hr]) deduped.set(Math.floor(s.ts / 2000) * 2000, s);
-    return Array.from(deduped.values())
-      .sort((a, b) => a.ts - b.ts)
-      .slice(-180);
-  }
 
-  private getHistoryForMcp(nodeId: string, range: TimeRange): NodeSample[] {
     const key = `${nodeId}:${range}`;
     const now = Date.now();
-    const cached = this.mcpHistoryCache.get(key);
+    const cached = this.historyCache.get(key);
     if (cached && now < cached.expiresAt) {
       return cached.samples;
     }
 
     const sql = this.ctx.storage.sql;
-    const isShort = range === '10m';
-    const tier = isShort ? 'hr' : 'ar';
-    const windowMs = isShort
-      ? 10 * 60_000
-      : range === '1h'
-      ? 60 * 60_000
-      : range === '6h'
-      ? 6 * 60 * 60_000
-      : 24 * 60 * 60_000;
-    const rowLimit = isShort ? 200 : range === '1h' ? 60 : range === '6h' ? 360 : 720;
-    const ttlMs = isShort ? 15_000 : range === '1h' ? 60_000 : 120_000;
+    const windowMs =
+      range === '10m'
+        ? 10 * 60_000
+        : range === '1h'
+        ? 60 * 60_000
+        : range === '6h'
+        ? 6 * 60 * 60_000
+        : 24 * 60 * 60_000;
+    const rowLimit = range === '10m' ? 15 : range === '1h' ? 60 : range === '6h' ? 360 : 720;
+    const ttlMs = range === '10m' ? 15_000 : range === '1h' ? 60_000 : 120_000;
 
-    // Indexed DESC + LIMIT bounds rows_read per MCP call even on busy polling.
+    // Indexed backward PK scan + LIMIT bounds rows_read per call even under polling.
     const rows = sql
       .exec<{ data: string }>(
-        'SELECT data FROM samples WHERE node_id = ? AND tier = ? AND ts >= ? ORDER BY ts DESC LIMIT ?',
+        "SELECT data FROM samples WHERE node_id = ? AND tier = 'ar' AND ts >= ? ORDER BY ts DESC LIMIT ?",
         nodeId,
-        tier,
         now - windowMs,
         rowLimit
       )
       .toArray();
     const samples = rows.reverse().map((r) => JSON.parse(r.data) as NodeSample);
 
-    if (this.mcpHistoryCache.size >= 64) {
-      const oldestKey = this.mcpHistoryCache.keys().next().value;
-      if (oldestKey !== undefined) this.mcpHistoryCache.delete(oldestKey);
+    if (this.historyCache.size >= 64) {
+      const oldestKey = this.historyCache.keys().next().value;
+      if (oldestKey !== undefined) this.historyCache.delete(oldestKey);
     }
-    this.mcpHistoryCache.set(key, { expiresAt: now + ttlMs, samples });
+    this.historyCache.set(key, { expiresAt: now + ttlMs, samples });
     return samples;
   }
 
@@ -731,7 +819,7 @@ export class MonitorHub {
         const now = Date.now();
         const result = handleMcpPayload(payload, {
           listNodes: () => this.listNodes().map((n) => sanitizeNode(n, now)),
-          getHistory: (nodeId, range) => this.getHistoryForMcp(nodeId, range),
+          getHistory: (nodeId, range) => this.getHistoryCached(nodeId, range),
         });
         if (result.body === null) {
           return new Response(null, { status: result.status });
@@ -758,10 +846,12 @@ export class MonitorHub {
       if (password.length < 6 || password.length > 128) {
         return json({ error: '管理员密码长度需在 6 到 128 个字符之间' }, 400);
       }
-      await this.ctx.storage.put('admin_auth', {
+      const newAdmin: StoredAdmin = {
         user,
         passwordHash: await hashPassword(password),
-      } satisfies StoredAdmin);
+      };
+      await this.ctx.storage.put('admin_auth', newAdmin);
+      this.cachedStoredAdmin = newAdmin;
       this.loginFailures.delete(ip);
       const token = await createSessionToken(await this.getSessionSecret(), user);
       return json(
@@ -849,14 +939,16 @@ export class MonitorHub {
       if (newPassword.length < 6 || newPassword.length > 128) {
         return json({ error: '新密码长度需在 6 到 128 个字符之间' }, 400);
       }
-      await this.ctx.storage.put('admin_auth', {
+      const updatedAdmin: StoredAdmin = {
         user: stored.user,
         passwordHash: await hashPassword(newPassword),
-      } satisfies StoredAdmin);
+      };
+      await this.ctx.storage.put('admin_auth', updatedAdmin);
+      this.cachedStoredAdmin = updatedAdmin;
       return json({ ok: true });
     }
 
-    // --- Read Routes ---
+    // --- Read Routes (served from memory first to minimize DO rows_read) ---
     if (pathname === '/api/nodes' && method === 'GET') {
       if (!this.publicRead) {
         const denied = await this.requireAdmin(req);
@@ -867,7 +959,7 @@ export class MonitorHub {
       const probeConfig = await this.getProbeConfig();
       const histories: Record<string, NodeSample[]> = {};
       for (const n of storedNodes) {
-        histories[n.id] = this.getHistory(n.id, '10m');
+        histories[n.id] = this.getLiveRecent(n.id);
       }
       return json({
         nodes: storedNodes.map((n) => sanitizeNode(n, now)),
@@ -888,7 +980,7 @@ export class MonitorHub {
       const rawRange = url.searchParams.get('range') || '10m';
       const range: TimeRange =
         rawRange === '1h' || rawRange === '6h' || rawRange === '24h' ? rawRange : '10m';
-      return json({ nodeId: id, range, samples: this.getHistory(id, range) });
+      return json({ nodeId: id, range, samples: this.getHistoryCached(id, range) });
     }
 
     // --- Node Management Routes ---
@@ -928,7 +1020,8 @@ export class MonitorHub {
           cm: emptyCarrier(probeConfig.targets.cm),
         },
       };
-      this.saveNode(newNode);
+      this.saveNodeImmediate(newNode);
+      await this.ensureCleanupAlarm();
       return json({ node: sanitizeNode(newNode, now), token }, 201);
     }
 
@@ -940,6 +1033,11 @@ export class MonitorHub {
       if (!this.getNode(id)) return json({ error: '节点不存在' }, 404);
       this.ctx.storage.sql.exec('DELETE FROM nodes WHERE id = ?', id);
       this.ctx.storage.sql.exec('DELETE FROM samples WHERE node_id = ?', id);
+      this.liveNodes.delete(id);
+      this.liveRecentSamples.delete(id);
+      this.lastSampleBucket.delete(id);
+      this.dirtyNodeIds.delete(id);
+      this.invalidateNodeHistoryCache(id);
       return json({ ok: true });
     }
 
@@ -985,79 +1083,153 @@ export class MonitorHub {
         const n = Number(v);
         return Number.isFinite(n) && n >= 0 ? Number(n.toFixed(1)) : null;
       };
-      const ts = Date.now();
-      if (typeof body.hostname === 'string' && body.hostname.trim()) {
-        node.hostname = body.hostname.trim().slice(0, 64);
+      const now = Date.now();
+      const rawItems: Array<Record<string, unknown>> = Array.isArray(body.samples)
+        ? body.samples.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        : [body];
+
+      // Merge/discard backlog payloads: drop expired/future-skewed points and keep only the newest sample.
+      let newestTs = 0;
+      let newestRaw: Record<string, unknown> | null = null;
+      const minTs = now - ARCHIVE_RETENTION_MS;
+      const maxTs = now + MAX_FUTURE_SKEW_MS;
+
+      for (const item of rawItems) {
+        const rawTs = Number(item.ts);
+        const itemTs = Number.isFinite(rawTs) && rawTs > 0 ? Math.round(rawTs) : now;
+        if (itemTs < minTs || itemTs > maxTs) continue;
+        if (itemTs >= newestTs) {
+          newestTs = itemTs;
+          newestRaw = item;
+        }
       }
-      if (typeof body.os === 'string' && body.os.trim()) node.os = body.os.trim().slice(0, 64);
-      if (typeof body.arch === 'string' && body.arch.trim()) node.arch = body.arch.trim().slice(0, 32);
-      if (Number(body.cpuCores) > 0) node.cpuCores = Math.min(512, Math.round(Number(body.cpuCores)));
-      const memTotal = num(body.memTotalBytes, node.memTotalBytes);
-      const diskTotal = num(body.diskTotalBytes, node.diskTotalBytes);
-      node.memTotalBytes = memTotal;
-      node.diskTotalBytes = diskTotal;
-      node.lastSeenAt = ts;
 
-      const ctMs = optNum(body.ctMs);
-      const cuMs = optNum(body.cuMs);
-      const cmMs = optNum(body.cmMs);
-      const sample: NodeSample = {
-        ts,
-        cpuPct: Math.min(100, Number(num(body.cpuPct).toFixed(1))),
-        memPct: Math.min(100, Number(num(body.memPct).toFixed(1))),
-        memUsedBytes: num(body.memUsedBytes),
-        memTotalBytes: memTotal,
-        swapPct: Math.min(100, Number(num(body.swapPct).toFixed(1))),
-        swapUsedBytes: num(body.swapUsedBytes),
-        swapTotalBytes: num(body.swapTotalBytes),
-        diskPct: Math.min(100, Number(num(body.diskPct).toFixed(1))),
-        diskUsedBytes: num(body.diskUsedBytes),
-        diskTotalBytes: diskTotal,
-        netRxBps: Math.round(num(body.netRxBps)),
-        netTxBps: Math.round(num(body.netTxBps)),
-        netRxTotal: Math.round(num(body.netRxTotal)),
-        netTxTotal: Math.round(num(body.netTxTotal)),
-        load1: Number(num(body.load1).toFixed(2)),
-        load5: Number(num(body.load5).toFixed(2)),
-        load15: Number(num(body.load15).toFixed(2)),
-        uptimeSec: Math.round(num(body.uptimeSec)),
-        ctMs,
-        ctLoss: Math.min(100, Number(num(body.ctLoss, ctMs === null ? 100 : 0).toFixed(1))),
-        cuMs,
-        cuLoss: Math.min(100, Number(num(body.cuLoss, cuMs === null ? 100 : 0).toFixed(1))),
-        cmMs,
-        cmLoss: Math.min(100, Number(num(body.cmLoss, cmMs === null ? 100 : 0).toFixed(1))),
-      };
+      if (!newestRaw) {
+        return json({ ok: true, skipped: true, reason: 'no_valid_samples' });
+      }
 
-      const probeConfig = await this.getProbeConfig();
-      const updateCarrier = (key: CarrierKey, ms: number | null, loss: number) => {
-        const target = probeConfig.targets[key];
-        const prev = node.carriers[key] || emptyCarrier(target);
-        node.carriers[key] = {
-          ...prev,
-          key,
-          label: target.label,
-          target: target.mode === 'http' && target.url ? target.url : `${target.host}:${target.port}`,
-          mode: target.mode,
-          latencyMs: ms,
-          lossPct: loss,
-          avgMs: ms,
-          minMs: prev.minMs === null ? ms : ms !== null ? Math.min(prev.minMs, ms) : prev.minMs,
-          maxMs: prev.maxMs === null ? ms : ms !== null ? Math.max(prev.maxMs, ms) : prev.maxMs,
-          sent: prev.sent + 1,
-          lost: prev.lost + (ms === null ? 1 : 0),
-          status: ms === null || loss >= 50 ? 'down' : loss > 0 || ms > 180 ? 'warn' : 'ok',
-          lastCheckedAt: ts,
+      const toSample = (item: Record<string, unknown>, sampleTs: number): NodeSample => {
+        const memTotal = num(item.memTotalBytes, node.memTotalBytes);
+        const diskTotal = num(item.diskTotalBytes, node.diskTotalBytes);
+        const ctMs = optNum(item.ctMs);
+        const cuMs = optNum(item.cuMs);
+        const cmMs = optNum(item.cmMs);
+        return {
+          ts: sampleTs,
+          cpuPct: Math.min(100, Number(num(item.cpuPct).toFixed(1))),
+          memPct: Math.min(100, Number(num(item.memPct).toFixed(1))),
+          memUsedBytes: num(item.memUsedBytes),
+          memTotalBytes: memTotal,
+          swapPct: Math.min(100, Number(num(item.swapPct).toFixed(1))),
+          swapUsedBytes: num(item.swapUsedBytes),
+          swapTotalBytes: num(item.swapTotalBytes),
+          diskPct: Math.min(100, Number(num(item.diskPct).toFixed(1))),
+          diskUsedBytes: num(item.diskUsedBytes),
+          diskTotalBytes: diskTotal,
+          netRxBps: Math.round(num(item.netRxBps)),
+          netTxBps: Math.round(num(item.netTxBps)),
+          netRxTotal: Math.round(num(item.netRxTotal)),
+          netTxTotal: Math.round(num(item.netTxTotal)),
+          load1: Number(num(item.load1).toFixed(2)),
+          load5: Number(num(item.load5).toFixed(2)),
+          load15: Number(num(item.load15).toFixed(2)),
+          uptimeSec: Math.round(num(item.uptimeSec)),
+          ctMs,
+          ctLoss: Math.min(100, Number(num(item.ctLoss, ctMs === null ? 100 : 0).toFixed(1))),
+          cuMs,
+          cuLoss: Math.min(100, Number(num(item.cuLoss, cuMs === null ? 100 : 0).toFixed(1))),
+          cmMs,
+          cmLoss: Math.min(100, Number(num(item.cmLoss, cmMs === null ? 100 : 0).toFixed(1))),
         };
       };
-      updateCarrier('ct', ctMs, sample.ctLoss);
-      updateCarrier('cu', cuMs, sample.cuLoss);
-      updateCarrier('cm', cmMs, sample.cmLoss);
 
-      node.latest = sample;
-      this.saveNode(node);
-      this.appendSample(node.id, sample);
-      return json({ ok: true });
+      const newestSample = toSample(newestRaw, newestTs);
+      let metadataChanged = false;
+      const applyMetadata = (src: Record<string, unknown>) => {
+        if (typeof src.hostname === 'string' && src.hostname.trim()) {
+          const next = src.hostname.trim().slice(0, 64);
+          if (next !== node.hostname) {
+            node.hostname = next;
+            metadataChanged = true;
+          }
+        }
+        if (typeof src.os === 'string' && src.os.trim()) {
+          const next = src.os.trim().slice(0, 64);
+          if (next !== node.os) {
+            node.os = next;
+            metadataChanged = true;
+          }
+        }
+        if (typeof src.arch === 'string' && src.arch.trim()) {
+          const next = src.arch.trim().slice(0, 32);
+          if (next !== node.arch) {
+            node.arch = next;
+            metadataChanged = true;
+          }
+        }
+        if (Number(src.cpuCores) > 0) {
+          const next = Math.min(512, Math.round(Number(src.cpuCores)));
+          if (next !== node.cpuCores) {
+            node.cpuCores = next;
+            metadataChanged = true;
+          }
+        }
+        const memTotal = num(src.memTotalBytes, node.memTotalBytes);
+        const diskTotal = num(src.diskTotalBytes, node.diskTotalBytes);
+        if (memTotal > 0 && memTotal !== node.memTotalBytes) {
+          node.memTotalBytes = memTotal;
+          metadataChanged = true;
+        }
+        if (diskTotal > 0 && diskTotal !== node.diskTotalBytes) {
+          node.diskTotalBytes = diskTotal;
+          metadataChanged = true;
+        }
+      };
+
+      // Update live in-memory node state immediately (stale backlog packets never overwrite newer state).
+      if (newestTs >= node.lastSeenAt) {
+        applyMetadata(newestRaw);
+        node.lastSeenAt = newestTs;
+        const probeConfig = await this.getProbeConfig();
+        const updateCarrier = (key: CarrierKey, ms: number | null, loss: number) => {
+          const target = probeConfig.targets[key];
+          const prev = node.carriers[key] || emptyCarrier(target);
+          node.carriers[key] = {
+            ...prev,
+            key,
+            label: target.label,
+            target: target.mode === 'http' && target.url ? target.url : `${target.host}:${target.port}`,
+            mode: target.mode,
+            latencyMs: ms,
+            lossPct: loss,
+            avgMs: ms,
+            minMs: prev.minMs === null ? ms : ms !== null ? Math.min(prev.minMs, ms) : prev.minMs,
+            maxMs: prev.maxMs === null ? ms : ms !== null ? Math.max(prev.maxMs, ms) : prev.maxMs,
+            sent: prev.sent + 1,
+            lost: prev.lost + (ms === null ? 1 : 0),
+            status: ms === null || loss >= 50 ? 'down' : loss > 0 || ms > 180 ? 'warn' : 'ok',
+            lastCheckedAt: newestTs,
+          };
+        };
+        updateCarrier('ct', newestSample.ctMs, newestSample.ctLoss);
+        updateCarrier('cu', newestSample.cuMs, newestSample.cuLoss);
+        updateCarrier('cm', newestSample.cmMs, newestSample.cmLoss);
+        node.latest = newestSample;
+        this.recordLiveSample(node.id, newestSample);
+        if (metadataChanged) {
+          this.saveNodeImmediate(node);
+        } else {
+          this.dirtyNodeIds.add(node.id);
+        }
+      }
+
+      // On backlog bursts (e.g. after reset), discard older backlog points and only persist
+      // at most the single newest unsaved minute bucket (<= 1 SQLite write/node/60s).
+      const persisted = this.persistThrottledSample(node.id, newestSample);
+      if (persisted) {
+        await this.ensureCleanupAlarm();
+      }
+      return json({ ok: true, persisted, droppedBacklog: Math.max(0, rawItems.length - 1) });
     }
 
     // --- Probe Config ---
@@ -1087,6 +1259,7 @@ export class MonitorHub {
           },
         };
         await this.ctx.storage.put('probe_config', updated);
+        this.cachedProbeConfig = updated;
         return json({ probeConfig: updated });
       } catch (err) {
         return json({ error: err instanceof Error ? err.message : '配置无效' }, 400);

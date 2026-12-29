@@ -17,7 +17,7 @@ function buildOneLineInstallCmd(origin: string, nodeId: string, token: string): 
 #!/usr/bin/env bash
 ENDPOINT="${endpoint}"
 TOKEN="${token}"
-INTERVAL=3
+INTERVAL=60
 read_cpu() { awk '/^cpu / {print $2+$3+$4+$5+$6+$7+$8, $5+$6}' /proc/stat; }
 read_net() { awk -F'[: ]+' 'NR>2 && $2!="lo" && $2!~/^docker/ && $2!~/^veth/ {rx+=$3; tx+=$11} END {print rx+0, tx+0}' /proc/net/dev; }
 tcp_ping() {
